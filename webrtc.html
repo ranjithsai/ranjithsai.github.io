@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebRTC Preflight + Mic Meter + Join Audio Later</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial,
+          sans-serif;
+        margin: 16px;
+      }
+      button {
+        padding: 10px 14px;
+        font-size: 16px;
+        margin-right: 8px;
+      }
+      .row {
+        margin: 12px 0;
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      video {
+        width: 100%;
+        max-width: 420px;
+        background: #111;
+        border-radius: 10px;
+      }
+      .card {
+        border: 1px solid #ddd;
+        border-radius: 12px;
+        padding: 12px;
+        margin-top: 12px;
+      }
+      .ok {
+        color: #0a7a0a;
+      }
+      .warn {
+        color: #a65b00;
+      }
+      .err {
+        color: #b00020;
+      }
+      .small {
+        font-size: 13px;
+        color: #444;
+      }
+      .pill {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #f2f2f2;
+      }
+      .meterWrap {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-top: 10px;
+      }
+      .meter {
+        width: 240px;
+        height: 14px;
+        background: #eee;
+        border-radius: 999px;
+        overflow: hidden;
+      }
+      .fill {
+        height: 100%;
+        width: 0%;
+        background: #555;
+        transition: width 60ms linear;
+      }
+      .kv {
+        display: grid;
+        grid-template-columns: 120px 1fr;
+        gap: 6px 10px;
+        margin-top: 10px;
+      }
+      pre {
+        white-space: pre-wrap;
+      }
+      audio {
+        width: 100%;
+        max-width: 420px;
+        margin-top: 10px;
+      }
+    </style>
+  </head>
+
+  <body>
+    <h2>WebRTC Permission Preflight + Live Mic Meter</h2>
+    <p class="small">
+      Tap <b>Join</b>. This requests <b>camera first</b>, then
+      <b>microphone</b>. If mic is connected, the meter moves as you speak. You
+      can also start mic later via <b>Join Audio Now</b> (useful after ending a
+      cellular call).
+    </p>
+
+    <div class="row">
+      <button id="btnJoin">Join (Camera → Mic)</button>
+      <button id="btnVideoOnly" disabled>Join Video Only</button>
+      <button id="btnJoinAudioLater" disabled>Join Audio Now</button>
+      <button id="btnStop" disabled>Stop</button>
+      <button id="btnMonitor" disabled>Monitor Mic (playback)</button>
+    </div>
+
+    <div class="row">
+      <span class="pill">HTTPS required (or localhost)</span>
+      <span class="pill">Tap button (user gesture)</span>
+    </div>
+
+    <div class="card">
+      <div><b>Status</b>: <span id="status">Idle</span></div>
+      <div class="small">Last event: <span id="event">—</span></div>
+
+      <div class="meterWrap">
+        <div>
+          <div class="small"><b>Mic level</b></div>
+          <div class="meter"><div id="meterFill" class="fill"></div></div>
+          <div class="small">
+            RMS: <span id="rms">0.000</span> | Peak:
+            <span id="peak">0.000</span>
+          </div>
+        </div>
+        <div class="kv small" style="min-width: 260px">
+          <div>Mic track</div>
+          <div id="micTrack">—</div>
+          <div>Mic muted?</div>
+          <div id="micMuted">—</div>
+          <div>AudioContext</div>
+          <div id="acState">—</div>
+        </div>
+      </div>
+
+      <pre id="log" class="small" style="margin-top: 10px"></pre>
+    </div>
+
+    <h3>Preview (Video)</h3>
+    <video id="preview" playsinline autoplay muted></video>
+    <p class="small">Video preview is muted to avoid feedback.</p>
+
+    <audio id="monitorOut" controls playsinline></audio>
+
+    <script>
+      (() => {
+        const $ = (id) => document.getElementById(id);
+
+        const statusEl = $("status");
+        const eventEl = $("event");
+        const logEl = $("log");
+        const videoEl = $("preview");
+
+        const meterFill = $("meterFill");
+        const rmsEl = $("rms");
+        const peakEl = $("peak");
+        const micTrackEl = $("micTrack");
+        const micMutedEl = $("micMuted");
+        const acStateEl = $("acState");
+
+        const monitorAudioEl = $("monitorOut");
+
+        const btnJoin = $("btnJoin");
+        const btnVideoOnly = $("btnVideoOnly");
+        const btnJoinAudioLater = $("btnJoinAudioLater");
+        const btnStop = $("btnStop");
+        const btnMonitor = $("btnMonitor");
+
+        let videoStream = null;
+        let audioStream = null;
+        let combinedStream = null;
+
+        // WebAudio for mic meter
+        let audioCtx = null;
+        let analyser = null;
+        let meterRAF = null;
+        let micSourceNode = null;
+
+        let monitorEnabled = false;
+
+        function log(msg) {
+          const line = `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+          logEl.textContent += line;
+          logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        function setStatus(text, cls) {
+          statusEl.className = cls || "";
+          statusEl.textContent = text;
+        }
+
+        function setEvent(text) {
+          eventEl.textContent = text;
+        }
+
+        function supportsGetUserMedia() {
+          return !!(
+            navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+          );
+        }
+
+        function isSecureEnough() {
+          const isLocalhost =
+            location.hostname === "localhost" ||
+            location.hostname === "127.0.0.1" ||
+            location.hostname.endsWith(".local");
+          return location.protocol === "https:" || isLocalhost;
+        }
+
+        function stopStream(stream) {
+          if (!stream) return;
+          for (const track of stream.getTracks()) track.stop();
+        }
+
+        function attachPreview(stream) {
+          videoEl.srcObject = stream;
+        }
+
+        function combine(videoOnly, audioOnly) {
+          const tracks = [];
+          if (videoOnly) tracks.push(...videoOnly.getVideoTracks());
+          if (audioOnly) tracks.push(...audioOnly.getAudioTracks());
+          return new MediaStream(tracks);
+        }
+
+        function updateButtons({ joined }) {
+          // joined means we have at least video running
+          btnJoin.disabled = joined;
+          btnVideoOnly.disabled = joined;
+          btnStop.disabled = !joined;
+
+          // Allow joining audio later only after we have video-only or video started.
+          btnJoinAudioLater.disabled = !joined || !!audioStream;
+
+          // Monitor only makes sense if audio exists
+          btnMonitor.disabled = !joined || !audioStream;
+        }
+
+        function classifyGetUserMediaError(err) {
+          const name = err?.name || "UnknownError";
+          const message = err?.message || String(err);
+          let hint = "";
+          if (name === "NotAllowedError" || name === "SecurityError") {
+            hint =
+              "Permission denied/blocked. Ensure HTTPS + iOS Chrome Microphone is ON (Settings → Chrome → Microphone).";
+          } else if (name === "NotFoundError") {
+            hint = "No mic/camera found (or unavailable).";
+          } else if (name === "NotReadableError") {
+            hint =
+              "Device is busy/unavailable. Another app may be using the mic, or iOS audio session conflict (e.g., active phone call).";
+          } else if (name === "OverconstrainedError") {
+            hint = "Constraints can’t be satisfied. Try relaxing constraints.";
+          }
+          return { name, message, hint };
+        }
+
+        function addTrackDiagnostics(stream, label) {
+          if (!stream) return;
+          for (const track of stream.getTracks()) {
+            track.addEventListener("ended", () =>
+              log(`${label} track ended: ${track.kind}`)
+            );
+            track.addEventListener("mute", () =>
+              log(`${label} track muted: ${track.kind}`)
+            );
+            track.addEventListener("unmute", () =>
+              log(`${label} track unmuted: ${track.kind}`)
+            );
+          }
+        }
+
+        async function requestCameraFirst() {
+          setEvent("Requesting camera (video only)...");
+          log("Requesting camera: getUserMedia({ video: true, audio: false })");
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: "user",
+              width: { ideal: 1280 },
+              height: { ideal: 720 }
+            },
+            audio: false
+          });
+          log(
+            `Camera granted. Tracks: ${stream
+              .getTracks()
+              .map((t) => t.kind + ":" + t.readyState)
+              .join(", ")}`
+          );
+          return stream;
+        }
+
+        async function requestMicrophone() {
+          setEvent("Requesting microphone (audio only)...");
+          log(
+            "Requesting microphone: getUserMedia({ audio: true, video: false })"
+          );
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: false
+          });
+          log(
+            `Microphone granted. Tracks: ${stream
+              .getTracks()
+              .map((t) => t.kind + ":" + t.readyState)
+              .join(", ")}`
+          );
+
+          // Listen for track state changes
+          const audioTrack = stream.getAudioTracks()[0];
+          if (audioTrack) {
+            // Check if track is already muted (e.g., during active cellular call)
+            if (audioTrack.muted) {
+              log(
+                "⚠️ Microphone track is already muted (cellular call in progress?)"
+              );
+              log(
+                `stream.active: ${stream.active}, track.readyState: ${audioTrack.readyState}, track.muted: ${audioTrack.muted}`
+              );
+              setStatus(
+                "Mic granted but muted (cellular call active?)",
+                "warn"
+              );
+            }
+
+            audioTrack.addEventListener("ended", () => {
+              log("🔴 Microphone track ended");
+              log(
+                `stream.active: ${stream.active}, track.readyState: ${audioTrack.readyState}`
+              );
+              setEvent("Microphone inactive - ended");
+            });
+
+            audioTrack.addEventListener("mute", () => {
+              log("🔇 Microphone track muted (likely cellular call)");
+              log(
+                `stream.active: ${stream.active}, track.readyState: ${audioTrack.readyState}, track.muted: ${audioTrack.muted}`
+              );
+              setEvent("Microphone muted");
+              setStatus("Mic muted (cellular call?)", "warn");
+            });
+
+            audioTrack.addEventListener("unmute", () => {
+              log("🔊 Microphone track unmuted");
+              log(
+                `stream.active: ${stream.active}, track.readyState: ${audioTrack.readyState}, track.muted: ${audioTrack.muted}`
+              );
+              setEvent("Microphone active");
+              setStatus("Mic active", "ok");
+            });
+          }
+
+          return stream;
+        }
+
+        async function startMicMeter(micStream) {
+          stopMicMeter();
+
+          const track = micStream.getAudioTracks()[0];
+          if (!track) {
+            log("No audio track found for mic meter.");
+            return;
+          }
+
+          micTrackEl.textContent = `${
+            track.label || "(label unavailable)"
+          } | state=${track.readyState}`;
+          micMutedEl.textContent = String(track.muted);
+
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+          acStateEl.textContent = audioCtx.state;
+
+          if (audioCtx.state !== "running") {
+            try {
+              await audioCtx.resume();
+            } catch (e) {
+              log(`AudioContext resume failed: ${e?.message || e}`);
+            }
+          }
+          acStateEl.textContent = audioCtx.state;
+
+          analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 2048;
+          analyser.smoothingTimeConstant = 0.8;
+
+          micSourceNode = audioCtx.createMediaStreamSource(micStream);
+          micSourceNode.connect(analyser);
+
+          const buffer = new Float32Array(analyser.fftSize);
+          let peakHold = 0;
+
+          const tick = () => {
+            if (!analyser) return;
+
+            analyser.getFloatTimeDomainData(buffer);
+
+            let sumSq = 0;
+            let peak = 0;
+            for (let i = 0; i < buffer.length; i++) {
+              const v = buffer[i];
+              sumSq += v * v;
+              const av = Math.abs(v);
+              if (av > peak) peak = av;
+            }
+            const rms = Math.sqrt(sumSq / buffer.length);
+
+            peakHold = Math.max(peak, peakHold * 0.95);
+
+            const meterPct = Math.max(0, Math.min(100, rms * 400));
+            meterFill.style.width = meterPct.toFixed(1) + "%";
+
+            rmsEl.textContent = rms.toFixed(3);
+            peakEl.textContent = peakHold.toFixed(3);
+
+            micMutedEl.textContent = String(track.muted);
+            micTrackEl.textContent = `${
+              track.label || "(label unavailable)"
+            } | state=${track.readyState}`;
+            acStateEl.textContent = audioCtx ? audioCtx.state : "—";
+
+            // Check if track became inactive
+            if (track.readyState === "ended") {
+              log("⚠️ Track readyState changed to ended in meter loop");
+              stopMicMeter();
+              return;
+            }
+
+            meterRAF = requestAnimationFrame(tick);
+          };
+
+          meterRAF = requestAnimationFrame(tick);
+          log("🎛️ Mic meter started. Speak to see movement.");
+        }
+
+        function stopMicMeter() {
+          if (meterRAF) cancelAnimationFrame(meterRAF);
+          meterRAF = null;
+
+          if (micSourceNode) {
+            try {
+              micSourceNode.disconnect();
+            } catch {}
+          }
+          micSourceNode = null;
+          analyser = null;
+
+          if (audioCtx) {
+            try {
+              audioCtx.close();
+            } catch {}
+          }
+          audioCtx = null;
+
+          meterFill.style.width = "0%";
+          rmsEl.textContent = "0.000";
+          peakEl.textContent = "0.000";
+          micTrackEl.textContent = "—";
+          micMutedEl.textContent = "—";
+          acStateEl.textContent = "—";
+        }
+
+        function setMonitor(enabled) {
+          monitorEnabled = enabled;
+          btnMonitor.textContent = enabled
+            ? "Stop Monitor"
+            : "Monitor Mic (playback)";
+
+          if (!audioStream) {
+            monitorAudioEl.srcObject = null;
+            return;
+          }
+
+          if (enabled) {
+            monitorAudioEl.srcObject = audioStream;
+            monitorAudioEl.play().catch(() => {});
+            log("🔊 Mic monitor enabled. Keep volume low to avoid feedback.");
+          } else {
+            monitorAudioEl.pause();
+            monitorAudioEl.srcObject = null;
+            log("🔇 Mic monitor disabled.");
+          }
+        }
+
+        async function ensureVideoStarted() {
+          if (videoStream) return;
+
+          // Start video-only if nothing started yet
+          videoStream = await requestCameraFirst();
+          addTrackDiagnostics(videoStream, "video");
+
+          combinedStream = combine(videoStream, null);
+          attachPreview(combinedStream);
+
+          setStatus(
+            "Video started (no audio yet). You can join audio later.",
+            "warn"
+          );
+        }
+
+        async function joinAudioNow() {
+          // Intended to be clicked after you end a phone call.
+          // This requests audio and merges it into the existing preview stream.
+          setEvent("Join Audio Now clicked…");
+          log(
+            "Attempting to acquire microphone and attach to existing session…"
+          );
+
+          try {
+            await ensureVideoStarted();
+
+            audioStream = await requestMicrophone();
+            addTrackDiagnostics(audioStream, "audio");
+
+            // Merge into combined stream (for preview + meter)
+            combinedStream = combine(videoStream, audioStream);
+            attachPreview(combinedStream);
+
+            setStatus("Audio joined successfully (mic active)", "ok");
+            btnMonitor.disabled = false;
+            btnJoinAudioLater.disabled = true;
+
+            await startMicMeter(audioStream);
+            log("✅ Mic joined later. Speak to see the meter move.");
+          } catch (err) {
+            const info = classifyGetUserMediaError(err);
+            setStatus(`Join Audio failed: ${info.name}`, "err");
+            log(`Audio error: ${info.name}: ${info.message}`);
+            log(`Hint: ${info.hint}`);
+            // Keep video running; user can try again later
+            btnJoinAudioLater.disabled = false;
+          }
+
+          updateButtons({ joined: true });
+        }
+
+        async function joinAudioVideo() {
+          logEl.textContent = "";
+          if (!supportsGetUserMedia()) {
+            setStatus("getUserMedia not supported", "err");
+            log("navigator.mediaDevices.getUserMedia missing.");
+            return;
+          }
+          if (!isSecureEnough()) {
+            setStatus("Needs HTTPS (or localhost) for mic/cam", "err");
+            log(`Insecure context: ${location.href}`);
+            return;
+          }
+
+          setStatus("Starting…", "");
+          setEvent("—");
+
+          // 1) Start video
+          try {
+            videoStream = await requestCameraFirst();
+            addTrackDiagnostics(videoStream, "video");
+            combinedStream = combine(videoStream, null);
+            attachPreview(combinedStream);
+
+            setStatus("Camera OK. Now requesting microphone…", "ok");
+            updateButtons({ joined: true });
+            btnJoinAudioLater.disabled = true; // until we see whether mic works now
+          } catch (err) {
+            const info = classifyGetUserMediaError(err);
+            setStatus(`Camera failed: ${info.name}`, "err");
+            log(`Camera error: ${info.name}: ${info.message}`);
+            log(`Hint: ${info.hint}`);
+            return;
+          }
+
+          // 2) Try mic now
+          try {
+            audioStream = await requestMicrophone();
+            addTrackDiagnostics(audioStream, "audio");
+            combinedStream = combine(videoStream, audioStream);
+            attachPreview(combinedStream);
+
+            setStatus("Camera + Microphone OK (full AV)", "ok");
+            await startMicMeter(audioStream);
+
+            log("✅ Full AV capture active.");
+          } catch (err) {
+            const info = classifyGetUserMediaError(err);
+            setStatus(
+              `Mic unavailable: ${info.name} (Video Only). Use 'Join Audio Now' later.`,
+              "warn"
+            );
+            log(`Mic error: ${info.name}: ${info.message}`);
+            log(`Hint: ${info.hint}`);
+            log(
+              "➡️ Continuing with VIDEO ONLY. After your call ends, tap 'Join Audio Now' to retry mic."
+            );
+            // Enable join-audio-later since mic didn't work
+            btnJoinAudioLater.disabled = false;
+          }
+
+          updateButtons({ joined: true });
+        }
+
+        async function joinVideoOnly() {
+          logEl.textContent = "";
+          if (!supportsGetUserMedia()) {
+            setStatus("getUserMedia not supported", "err");
+            return;
+          }
+          if (!isSecureEnough()) {
+            setStatus("Needs HTTPS (or localhost) for mic/cam", "err");
+            return;
+          }
+
+          try {
+            videoStream = await requestCameraFirst();
+            addTrackDiagnostics(videoStream, "video");
+            combinedStream = combine(videoStream, null);
+            attachPreview(combinedStream);
+
+            setStatus("Video Only running. You can join audio later.", "warn");
+            log("🎥 Video-only capture active.");
+            updateButtons({ joined: true });
+            btnJoinAudioLater.disabled = false;
+          } catch (err) {
+            const info = classifyGetUserMediaError(err);
+            setStatus(`Video Only failed: ${info.name}`, "err");
+            log(`Video error: ${info.name}: ${info.message}`);
+            log(`Hint: ${info.hint}`);
+          }
+        }
+
+        function stopAll() {
+          setEvent("Stopping tracks…");
+
+          setMonitor(false);
+          stopMicMeter();
+
+          stopStream(audioStream);
+          stopStream(videoStream);
+          stopStream(combinedStream);
+
+          audioStream = null;
+          videoStream = null;
+          combinedStream = null;
+
+          attachPreview(null);
+          monitorAudioEl.srcObject = null;
+
+          setStatus("Stopped", "");
+          btnMonitor.textContent = "Monitor Mic (playback)";
+          monitorEnabled = false;
+
+          btnJoin.disabled = false;
+          btnVideoOnly.disabled = true;
+          btnJoinAudioLater.disabled = true;
+          btnStop.disabled = true;
+          btnMonitor.disabled = true;
+
+          log("🛑 Stopped all tracks.");
+        }
+
+        btnJoin.addEventListener("click", joinAudioVideo);
+        btnVideoOnly.addEventListener("click", joinVideoOnly);
+        btnJoinAudioLater.addEventListener("click", joinAudioNow);
+        btnStop.addEventListener("click", stopAll);
+        btnMonitor.addEventListener("click", () => setMonitor(!monitorEnabled));
+
+        // initial UI
+        btnVideoOnly.disabled = false; // allow video-only even before join, if you want
+        btnJoinAudioLater.disabled = true;
+        btnStop.disabled = true;
+        btnMonitor.disabled = true;
+
+        if (!isSecureEnough()) {
+          setStatus(
+            "Note: Serve over HTTPS for reliable iOS permissions",
+            "warn"
+          );
+          log("⚠️ getUserMedia requires HTTPS on mobile browsers.");
+        } else {
+          setStatus("Idle", "");
+        }
+      })();
+    </script>
+  </body>
+</html>
